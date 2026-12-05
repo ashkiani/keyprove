@@ -49,7 +49,7 @@ function requireContainer(container) {
 }
 
 /** Existing sites can embed registration, supplying their own endpoints. */
-export function mountRegistration({ container, startUrl, finishUrl, onRegistered } = {}) {
+export function mountRegistration({ container, startUrl, finishUrl, onRegistered, algorithm } = {}) {
   requireContainer(container);
   const form = element('form', { className: 'kp-form' });
   const email = field(form, 'Email', 'email', { required: '' });
@@ -69,7 +69,12 @@ export function mountRegistration({ container, startUrl, finishUrl, onRegistered
       if (password.value !== confirm.value) throw new Error('Passwords do not match');
       const registrationOrigin = new URL(finishUrl, location.href).origin;
       const start = await postJson(startUrl, { email: email.value, invitationToken: invite.value });
-      created = await generateCredential({ email: email.value, password: password.value });
+      // The server advertises its policy; never silently fall back to ECDSA if PQ fails.
+      const chosenAlgorithm = algorithm ?? start.allowedAlgorithms?.[0] ?? 'ecdsa-p256-sha256';
+      if (start.allowedAlgorithms && !start.allowedAlgorithms.includes(chosenAlgorithm)) throw new Error('Selected algorithm is not allowed by the server');
+      const existing = await getCredential(email.value).catch(() => null);
+      if (existing && !window.confirm('Registration will replace the local credential for this email. Export an encrypted backup first if you need to retain it. Continue?')) throw new Error('Registration cancelled');
+      created = await generateCredential({ email: email.value, password: password.value, algorithm: chosenAlgorithm });
       const signature = await signEnrollment({ email: created.bundle.email, origin: registrationOrigin,
         token: start.token, challenge: start.challenge, publicKey: created.publicKey, privateKey: created.privateKey });
       const result = await postJson(finishUrl, { email: created.bundle.email, token: start.token,

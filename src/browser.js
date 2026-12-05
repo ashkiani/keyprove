@@ -1,7 +1,8 @@
 /** KeyProve browser client. No framework, bundler, or third-party packages required. */
 import {
-  COVERED_GET, COVERED_POST, SIGNATURE_ALGORITHM, SIGNATURE_TAG,
-  signatureBase, signatureHeader, signatureInput, contentDigest, jwkThumbprintSource
+  COVERED_GET, COVERED_POST, SIGNATURE_ALGORITHM,
+  signatureBase, signatureHeader, signatureInput, contentDigest, jwkThumbprintSource,
+  signatureProfile, algorithmForPublicKey, canonicalPublicJwk, enrollmentMessage
 } from './signatures.js';
 
 const encoder = new TextEncoder();
@@ -33,26 +34,42 @@ function emailOf(value) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw new Error('Invalid email');
   return email;
 }
-function publicJwk(jwk) {
-  if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || 'd' in jwk
-      || unb64url(jwk.x, 100).length !== 32 || unb64url(jwk.y, 100).length !== 32) {
-    throw new Error('Expected a P-256 public JWK');
-  }
-  return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+const publicJwk = canonicalPublicJwk;
+function keyAlgorithm(algorithm) {
+  const profile = signatureProfile(algorithm);
+  return algorithm === SIGNATURE_ALGORITHM ? { name: 'ECDSA', namedCurve: 'P-256' } : { name: profile.webName };
+}
+function signingAlgorithm(algorithm) {
+  return algorithm === SIGNATURE_ALGORITHM ? { name: 'ECDSA', hash: 'SHA-256' } : { name: signatureProfile(algorithm).webName };
+}
+async function exportPublicKey(key, algorithm) {
+  if (algorithm === SIGNATURE_ALGORITHM) return publicJwk(await crypto.subtle.exportKey('jwk', key));
+  // Raw public keys are portable even on runtimes that do not implement AKP JWK import/export.
+  const raw = await crypto.subtle.exportKey('raw-public', key);
+  return publicJwk({ kty: 'AKP', alg: signatureProfile(algorithm).webName, pub: b64url(raw) });
+}
+async function importPublicKey(jwk, algorithm) {
+  jwk = publicJwk(jwk);
+  return algorithm === SIGNATURE_ALGORITHM
+    ? crypto.subtle.importKey('jwk', jwk, keyAlgorithm(algorithm), false, ['verify'])
+    : crypto.subtle.importKey('raw-public', unb64url(jwk.pub), keyAlgorithm(algorithm), false, ['verify']);
 }
 function aad(bundle) {
-  return enc(JSON.stringify([BACKUP_TYPE, 1, bundle.email, bundle.publicKey.x, bundle.publicKey.y]));
+  if (bundle.version === 1) return enc(JSON.stringify([BACKUP_TYPE, 1, bundle.email, bundle.publicKey.x, bundle.publicKey.y]));
+  return enc(JSON.stringify([BACKUP_TYPE, 2, bundle.email, bundle.algorithm, jwkThumbprintSource(bundle.publicKey)]));
 }
 export function validateCredential(bundle) {
-  if (!bundle || bundle.type !== BACKUP_TYPE || bundle.version !== 1 || emailOf(bundle.email) !== bundle.email) {
+  if (!bundle || bundle.type !== BACKUP_TYPE || ![1, 2].includes(bundle.version) || emailOf(bundle.email) !== bundle.email) {
     throw new Error('Unsupported encrypted credential');
   }
-  publicJwk(bundle.publicKey);
+  const algorithm = algorithmForPublicKey(publicJwk(bundle.publicKey));
+  if (bundle.version === 1 ? algorithm !== SIGNATURE_ALGORITHM :
+      algorithm === SIGNATURE_ALGORITHM || bundle.algorithm !== algorithm) throw new Error('Invalid credential algorithm');
   const e = bundle.encryption;
   if (!e || e.kdf !== 'PBKDF2-SHA256' || e.cipher !== 'AES-256-GCM'
       || !Number.isInteger(e.iterations) || e.iterations < MIN_ITERATIONS || e.iterations > MAX_ITERATIONS
       || unb64url(e.salt, 100).length !== 16 || unb64url(e.iv, 100).length !== 12
-      || unb64url(e.wrappedPrivateKey).length < 80) {
+      || unb64url(e.wrappedPrivateKey, 32768).length < (bundle.version === 1 ? 80 : 48)) {
     throw new Error('Invalid encrypted credential parameters');
   }
   return bundle;
@@ -63,19 +80,23 @@ async function wrappingKey(password, salt, iterations) {
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base,
     { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
 }
-export async function generateCredential({ email, password, iterations = MIN_ITERATIONS }) {
+export async function generateCredential({ email, password, iterations = MIN_ITERATIONS, algorithm = SIGNATURE_ALGORITHM }) {
   email = emailOf(email);
   if (typeof password !== 'string' || password.length < 12) throw new Error('Password must have at least 12 characters');
   if (!Number.isInteger(iterations) || iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
     throw new Error('Unsupported PBKDF2 iteration count');
   }
   // Web Crypto requires an extractable private key briefly in order to wrap it.
-  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
-  const publicKey = publicJwk(await crypto.subtle.exportKey('jwk', pair.publicKey));
+  const params = keyAlgorithm(algorithm);
+  let pair;
+  try { pair = await crypto.subtle.generateKey(params, true, ['sign', 'verify']); }
+  catch (error) { if (error.name === 'NotSupportedError') throw new Error(`Native ${algorithm} is not supported by this runtime`, { cause: error }); throw error; }
+  const publicKey = await exportPublicKey(pair.publicKey, algorithm);
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const bundle = {
-    type: BACKUP_TYPE, version: 1, email, publicKey,
+    type: BACKUP_TYPE, version: algorithm === SIGNATURE_ALGORITHM ? 1 : 2, email, publicKey,
+    ...(algorithm === SIGNATURE_ALGORITHM ? {} : { algorithm }),
     encryption: { kdf: 'PBKDF2-SHA256', iterations, salt: b64url(salt),
       cipher: 'AES-256-GCM', iv: b64url(iv), wrappedPrivateKey: '' }
   };
@@ -89,31 +110,33 @@ export async function generateCredential({ email, password, iterations = MIN_ITE
 }
 export async function unlockCredential(bundle, password) {
   validateCredential(bundle);
+  const algorithm = algorithmForPublicKey(bundle.publicKey);
   const wrap = await wrappingKey(password, unb64url(bundle.encryption.salt), bundle.encryption.iterations);
-  const privateKey = await crypto.subtle.unwrapKey('pkcs8', unb64url(bundle.encryption.wrappedPrivateKey),
+  const privateKey = await crypto.subtle.unwrapKey('pkcs8', unb64url(bundle.encryption.wrappedPrivateKey, 32768),
     wrap, { name: 'AES-GCM', iv: unb64url(bundle.encryption.iv),
       additionalData: aad(bundle), tagLength: 128 },
-    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
-  const pub = await crypto.subtle.importKey('jwk', publicJwk(bundle.publicKey),
-    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    keyAlgorithm(algorithm), false, ['sign']);
+  const pub = await importPublicKey(bundle.publicKey, algorithm);
   const test = enc('BROWSER-KEY-AUTH-LOCAL-PAIR-CHECK-V1');
-  const proof = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, test);
-  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, proof, test)) {
+  const proof = await crypto.subtle.sign(signingAlgorithm(algorithm), privateKey, test);
+  if (!await crypto.subtle.verify(signingAlgorithm(algorithm), pub, proof, test)) {
     throw new Error('Private key does not match public key');
   }
   return privateKey;
 }
 export async function keyIdFromPublicKey(publicKey) {
   const source = jwkThumbprintSource(publicJwk(publicKey));
-  return 'jwk-sha256-' + b64url(await crypto.subtle.digest('SHA-256', enc(source)));
+  const { hash, digest } = signatureProfile(algorithmForPublicKey(publicKey));
+  return `jwk-${digest.replace('-', '')}-` + b64url(await crypto.subtle.digest(hash, enc(source)));
 }
 /** An enrollment authorization token/challenge is issued by the host app, not KeyProve. */
 export async function signEnrollment({ email, origin, token, challenge, publicKey, privateKey }) {
   email = emailOf(email);
   const jwk = publicJwk(publicKey);
   if (typeof token !== 'string' || typeof challenge !== 'string') throw new Error('Invalid enrollment challenge');
-  const msg = ['ENROLL-V1', new URL(origin).origin, email, token, challenge, jwk.x, jwk.y].join('\n');
-  return b64url(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, enc(msg)));
+  const algorithm = algorithmForPublicKey(jwk);
+  const msg = enrollmentMessage({ email, origin, token, challenge, publicKey: jwk });
+  return b64url(await crypto.subtle.sign(signingAlgorithm(algorithm), privateKey, enc(msg)));
 }
 /** Sign the *exact* request body string that fetch will transmit. */
 export async function signRequest({ url, method = 'GET', body, contentType = 'application/json', nonce,
@@ -128,19 +151,21 @@ export async function signRequest({ url, method = 'GET', body, contentType = 'ap
   const hasBody = method !== 'GET' && method !== 'HEAD';
   const bodyText = hasBody ? (body ?? '') : undefined;
   const covered = hasBody ? COVERED_POST : COVERED_GET;
+  const algorithm = algorithmForPublicKey(publicJwk(publicKey));
+  const profile = signatureProfile(algorithm);
   const parameters = [['created', created], ['nonce', nonce],
-    ['keyid', await keyIdFromPublicKey(publicKey)], ['alg', SIGNATURE_ALGORITHM], ['tag', SIGNATURE_TAG]];
+    ['keyid', await keyIdFromPublicKey(publicKey)], ['alg', algorithm], ['tag', profile.tag]];
   const fields = {};
   const headers = {};
   if (hasBody) {
-    const digest = contentDigest(b64(await crypto.subtle.digest('SHA-256', enc(bodyText))));
+    const digest = contentDigest(b64(await crypto.subtle.digest(profile.hash, enc(bodyText))), algorithm);
     fields['content-type'] = contentType;
     fields['content-digest'] = digest;
     headers['Content-Type'] = contentType;
     headers['Content-Digest'] = digest;
   }
   const base = signatureBase({ components: covered, parameters, method, targetUri: target.href, fields });
-  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, enc(base));
+  const sig = await crypto.subtle.sign(signingAlgorithm(algorithm), privateKey, enc(base));
   headers['Signature-Input'] = signatureInput(covered, parameters);
   headers.Signature = signatureHeader(b64(sig));
   return { headers, body: bodyText };

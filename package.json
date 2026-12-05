@@ -1,6 +1,6 @@
 {
   "name": "@ashkiani/keyprove",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "RFC 9421 proof-of-possession authentication with encrypted browser keys, invitations, and framework-neutral enrollment.",
   "type": "module",
   "license": "MIT",
@@ -33,6 +33,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.js",
+    "test:pq": "node --test test/post-quantum.test.js",
     "pack:check": "npm pack --dry-run",
     "demo": "node examples/server.js"
   },

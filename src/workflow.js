@@ -4,6 +4,7 @@
  */
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { createVerifier, verifyEnrollmentProof, keyIdFromPublicKey, KeyproveError } from './server.js';
+import { algorithmPolicy, algorithmForPublicKey, canonicalPublicJwk } from './signatures.js';
 import { registrationPage, loginPage, adminPage, getUiAsset } from './pages.js';
 
 const randomToken = (n = 24) => randomBytes(n).toString('base64url');
@@ -79,7 +80,8 @@ export function createMemoryStorage({ limit = 20_000 } = {}) {
  */
 export function createKeyprove({ storage = createMemoryStorage(), adminToken, expectedOrigin,
   invitationTtlMs = 24 * 60 * 60 * 1000, enrollmentTtlMs = 5 * 60 * 1000,
-  challengeTtlMs = 60_000, maxClockSkewSeconds = 90 } = {}) {
+  challengeTtlMs = 60_000, maxClockSkewSeconds = 90, algorithm, allowedAlgorithms } = {}) {
+  const policy = algorithmPolicy({ algorithm, allowedAlgorithms });
   requireStorage(storage);
   if (expectedOrigin !== undefined) originOf(expectedOrigin);
   positiveMs('invitationTtlMs', invitationTtlMs, 30 * 24 * 60 * 60 * 1000);
@@ -91,7 +93,7 @@ export function createKeyprove({ storage = createMemoryStorage(), adminToken, ex
       save: (id, record) => storage.save('challenge', id, record),
       consume: id => storage.consume('challenge', id)
     },
-    challengeTtlMs, maxClockSkewSeconds
+    challengeTtlMs, maxClockSkewSeconds, allowedAlgorithms: policy
   });
 
   async function issueRegistrationToken({ email, adminToken: providedAdminToken }) {
@@ -116,7 +118,7 @@ export function createKeyprove({ storage = createMemoryStorage(), adminToken, ex
     const challenge = randomToken(32);
     const expiresAt = Date.now() + enrollmentTtlMs;
     await storage.save('enrollment', sha(token), { email, origin, challenge, invitationId, expiresAt });
-    return { token, challenge, origin, expiresInSeconds: Math.ceil(enrollmentTtlMs / 1000) };
+    return { token, challenge, origin, allowedAlgorithms: [...policy], expiresInSeconds: Math.ceil(enrollmentTtlMs / 1000) };
   }
 
   async function finishRegistration({ email, token, challenge, publicKey, signature }) {
@@ -127,7 +129,11 @@ export function createKeyprove({ storage = createMemoryStorage(), adminToken, ex
     if (!pending || pending.email !== email || pending.challenge !== challenge ||
         pending.expiresAt <= Date.now()) fail('INVALID_ENROLLMENT');
     let valid = false;
-    try { valid = verifyEnrollmentProof({ email, origin: pending.origin, token, challenge, publicKey, signature }); }
+    try {
+      publicKey = canonicalPublicJwk(publicKey);
+      valid = policy.includes(algorithmForPublicKey(publicKey)) &&
+        verifyEnrollmentProof({ email, origin: pending.origin, token, challenge, publicKey, signature });
+    }
     catch { /* Malformed public keys/signatures fail closed. */ }
     if (!valid) fail('INVALID_ENROLLMENT_PROOF');
     let keyId;

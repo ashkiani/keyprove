@@ -10,8 +10,8 @@ KeyProve also supplies optional end-to-end enrollment: administrator-issued invi
 
 ## Requirements
 
-- Node.js 20 or newer on the server.
-- Modern browsers with Web Crypto, IndexedDB, and ES modules for browser credentials and optional UI.
+- Node.js 20 or newer for the original ECDSA mode. For ML-DSA use an up-to-date Node.js 24 LTS or newer with native ML-DSA and AKP JWK support (tested on Node.js 24.11.1).
+- Modern browsers with Web Crypto, IndexedDB, and ES modules for browser credentials and optional UI. ML-DSA additionally requires native Web Crypto key generation, raw-public import/export, PKCS#8 wrapping/unwrapping and signing; availability varies by browser/version. Unsupported clients fail rather than falling back to ECDSA.
 - A trustworthy browser origin and HTTPS for deployment. Localhost HTTP is suitable for local development.
 
 ## Install
@@ -30,7 +30,7 @@ The browser module is available as `@ashkiani/keyprove/browser`, and the optiona
 
 1. **Invitation:** An administrator authorizes an email address. KeyProve generates a random invitation token, stores **only its SHA-256 hash** through the host's storage callback, and returns the plaintext token once for the administrator to deliver.
 2. **Enrollment:** The user enters the email and token. KeyProve checks the saved invitation and issues a short-lived enrollment token and challenge.
-3. **Browser keys:** KeyProve's browser code creates an ECDSA P-256 key pair, encrypts the private key with a password-derived AES-256-GCM key, and signs the enrollment data. The private key and password are not sent to the server.
+3. **Browser keys:** KeyProve's browser code creates an ECDSA P-256 or ML-DSA key pair according to the selected algorithm, encrypts the private key with a password-derived AES-256-GCM key, and signs the enrollment data. The private key and password are not sent to the server.
 4. **Registration:** KeyProve verifies the proof, atomically consumes the invitation and enrollment token, and saves the registered public key through a callback.
 5. **Unlock:** The browser unlocks its encrypted private key into a non-extractable Web Crypto `CryptoKey` in memory.
 6. **Protected request:** The browser requests a one-time challenge and signs the actual HTTP request. KeyProve verifies the signature and atomically consumes the challenge; the host application then applies its authorization policy.
@@ -63,6 +63,59 @@ KeyProve stores a hash of the plaintext invitation token. Your database does not
 
 `createMemoryStorage()` is included for single-process demonstrations and testing. It loses registrations on restart and must **not** be used as a persistent or multi-instance authentication store.
 
+### Classical and post-quantum authentication (v1.1)
+
+ECDSA remains the default for backward compatibility. Choose a single algorithm on the server to enforce it for new registrations, challenge issuance and protected requests:
+
+```js
+const keyprove = createKeyprove({
+  adminToken: process.env.KEYPROVE_ADMIN_TOKEN,
+  storage,
+  algorithm: 'ml-dsa-65' // or ml-dsa-44, ml-dsa-87, ecdsa-p256-sha256
+});
+```
+
+The same options are available on `createVerifier()`. To allow an explicit migration period, use `allowedAlgorithms` **instead of** `algorithm`:
+
+```js
+const keyprove = createKeyprove({
+  adminToken: process.env.KEYPROVE_ADMIN_TOKEN,
+  storage,
+  allowedAlgorithms: ['ml-dsa-65', 'ecdsa-p256-sha256']
+});
+```
+
+The first allowed algorithm is the preferred algorithm for the built-in registration UI. A custom registration UI can supply `algorithm` to `mountRegistration()` or `generateCredential()`. The server exposes its policy in `startRegistration().allowedAlgorithms`, and checks it independently; the client cannot choose a disallowed algorithm or change the algorithm associated with a registered public key. A mixed policy permits classical authentication, so it is **not** a PQ-only policy and is not a hybrid dual-signature mode. Unsupported server configurations fail at startup.
+
+For a custom client:
+
+```js
+import { generateCredential } from '@ashkiani/keyprove/browser';
+
+const credential = await generateCredential({
+  email: 'alice@example.com',
+  password, // strong, user-supplied passphrase
+  algorithm: 'ml-dsa-65'
+});
+// signEnrollment(), unlockCredential(), signRequest() and signedFetch()
+// infer the algorithm from the public key or encrypted credential.
+```
+
+| HTTP signature algorithm | Raw public key | Raw signature | Base64 signature | Body digest |
+|---|---:|---:|---:|---|
+| `ecdsa-p256-sha256` | 64 bytes (x + y) | 64 | 88 | SHA-256 |
+| `ml-dsa-44` | 1,312 bytes | 2,420 | 3,228 | SHA-512 |
+| `ml-dsa-65` | 1,952 bytes | 3,309 | 4,412 | SHA-512 |
+| `ml-dsa-87` | 2,592 bytes | 4,627 | 6,172 | SHA-512 |
+
+ML-DSA uses the IANA registered RFC 9421 algorithm identifiers and pure ML-DSA with the empty context (not HashML-DSA). The PQ profiles use `tag="keyprove-v2"`, SHA-512 body digests and SHA-512 JWK thumbprints (`jwk-sha512-` prefix). Public JWKs follow RFC 9964 (`kty: 'AKP'`, `alg: 'ML-DSA-65'`, `pub: '...'`); the original EC JWKs, SHA-256 identifiers, enrollment messages and `keyprove-v1` signatures remain unchanged. SHA-512 strengthens the digest and identifier collision margin without changing the ML-DSA signing algorithm.
+
+ML-DSA encrypted backups use version 2, binding the algorithm and public key to the encrypted PKCS#8 private key through AES-GCM additional authenticated data. The password-based PBKDF2-SHA256 parameters, AES-256-GCM and IndexedDB database are retained. The existing 600,000–2,000,000 iteration range is configurable at credential generation; a high-entropy password is essential. A 256-bit cipher key does not imply a 256-bit password. Invitation tokens (192 random bits), challenges (256 random bits) and admin-token handling retain the existing workflow; the update does not claim that every surrounding mechanism provides the same security category as ML-DSA.
+
+**Migration:** Existing v1 encrypted backups and server-side EC records continue to work with ECDSA enabled. To migrate, export the old backup, enable the desired ML-DSA algorithm alongside ECDSA temporarily, issue a new invitation and generate/register a new key. Verify a signed request with the new credential, revoke the old public key through the host application, and remove ECDSA from the server policy when ready. The UI retains its one-local-credential-per-email behavior and warns before replacement. No automatic conversion, silent fallback or server-side revocation is performed. Update any host schemas that assume fixed EC coordinates, SHA-256 key IDs (new IDs are 97 characters), small signature fields or fixed credential versions. Serve updated browser assets together with the updated server package.
+
+**Deployment:** Check HTTP header limits end to end: ML-DSA-87 alone uses 6,179 characters in the Signature value including the RFC field wrapper. Allow enough space for other headers and enrollment JSON. HTTPS remains mandatory outside localhost; TLS configuration and post-quantum server certificates are outside KeyProve. Benchmark on your target infrastructure before selecting a production algorithm.
+
 ### Operations
 
 ```js
@@ -76,7 +129,7 @@ const invitation = await keyprove.issueRegistrationToken({
 const start = await keyprove.startRegistration({
   email, invitationToken, origin: 'https://api.example.com'
 });
-// { token, challenge, origin, expiresInSeconds }
+// { token, challenge, origin, allowedAlgorithms, expiresInSeconds }
 
 const registration = await keyprove.finishRegistration({
   email, token: start.token, challenge: start.challenge, publicKey, signature
@@ -199,7 +252,16 @@ npm run demo
 
 Visit `http://localhost:3130/auth/admin`, enter the administrator token printed in the terminal, issue an invitation, then open `/auth/register` to register and `/auth/login` to unlock and test a signed request. Restarting this example clears all registrations.
 
-Run automated tests with `npm test`.
+Select a post-quantum algorithm for the local demo (PowerShell):
+
+```powershell
+$env:KEYPROVE_ALGORITHM = 'ml-dsa-65'
+npm run demo
+```
+
+On Bash: `KEYPROVE_ALGORITHM=ml-dsa-65 npm run demo`.
+
+Run automated tests with `npm test`. The suite runs the classical regression tests on older Node releases and skips native PQ cases when unavailable. On an ML-DSA-capable runtime, `npm run test:pq` requires the native PQ cases to run. The tests exercise the browser module through Node Web Crypto; test the actual target browser and deployment separately.
 
 ## Existing lower-level API
 
@@ -209,7 +271,7 @@ The v0.1.0 API remains exported:
 - `@ashkiani/keyprove/browser`: `generateCredential()`, `unlockCredential()`, `saveCredential()`, `getCredential()`, `listCredentials()`, `deleteCredential()`, `validateCredential()`, `signEnrollment()`, `signRequest()`, `signedFetch()`, `keyIdFromPublicKey()`.
 - `@ashkiani/keyprove/signatures`: the existing RFC 9421 signature helpers.
 
-The original encrypted credential backup format and existing RFC 9421 signing profile are unchanged.
+The original encrypted credential backup format and existing ECDSA RFC 9421 signing profile are unchanged. Version 2 backups and the ML-DSA signing profiles are additive.
 
 ## Security considerations
 
@@ -225,8 +287,11 @@ The original encrypted credential backup format and existing RFC 9421 signing pr
 
 ## Standards
 
-- [RFC 9421](https://www.rfc-editor.org/rfc/rfc9421.html): HTTP Message Signatures. KeyProve supports one `sig1` request signature with ECDSA P-256/SHA-256 and mandatory metadata (`created`, `nonce`, `keyid`, `alg`, `tag`).
+- [RFC 9421](https://www.rfc-editor.org/rfc/rfc9421.html): HTTP Message Signatures. KeyProve supports one `sig1` request signature with ECDSA P-256/SHA-256 or ML-DSA and mandatory metadata (`created`, `nonce`, `keyid`, `alg`, `tag`).
 - [RFC 9530](https://www.rfc-editor.org/rfc/rfc9530.html): signed `Content-Digest` for request bodies.
+- [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final): ML-DSA digital signatures.
+- [IANA HTTP Signature Algorithms](https://www.iana.org/assignments/http-message-signature): registered ML-DSA HTTP signature identifiers.
+- [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html): ML-DSA AKP JWK representation and thumbprint members.
 - [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638.html): JWK thumbprints used for key IDs.
 
 KeyProve enforces a stricter request-signing profile than the general-purpose RFC, and does not implement all possible algorithms, HTTP components, or response signatures. It is not an independently audited authentication product.
