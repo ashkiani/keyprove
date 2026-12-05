@@ -6,7 +6,11 @@ import { createKeyprove, createMemoryStorage } from '@ashkiani/keyprove/server';
 const port = 3130;
 const origin = `http://localhost:${port}`;
 const adminToken = randomBytes(24).toString('base64url'); // Demo only; production: use a server secret.
-const auth = createKeyprove({ storage: createMemoryStorage(), adminToken, algorithm: process.env.KEYPROVE_ALGORITHM || undefined }); // expectedOrigin deliberately omitted.
+const auth = createKeyprove({ storage: createMemoryStorage(), adminToken,
+  algorithm: process.env.KEYPROVE_ALGORITHM || undefined,
+  allowedAlgorithms: process.env.KEYPROVE_ALLOWED_ALGORITHMS === undefined ? undefined
+    : process.env.KEYPROVE_ALLOWED_ALGORITHMS.split(',').map(value => value.trim())
+}); // expectedOrigin deliberately omitted.
 const pageOptions = {
   assetsBase: '/auth/assets', registrationStart: '/auth/register/start',
   registrationFinish: '/auth/register/finish', invitationUrl: '/auth/admin/invite',

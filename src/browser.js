@@ -2,7 +2,7 @@
 import {
   COVERED_GET, COVERED_POST, SIGNATURE_ALGORITHM,
   signatureBase, signatureHeader, signatureInput, contentDigest, jwkThumbprintSource,
-  signatureProfile, algorithmForPublicKey, canonicalPublicJwk, enrollmentMessage
+  signatureProfile, algorithmForPublicKey, canonicalPublicJwk, enrollmentMessage, algorithmPolicy
 } from './signatures.js';
 
 const encoder = new TextEncoder();
@@ -107,6 +107,34 @@ export async function generateCredential({ email, password, iterations = MIN_ITE
   // Only return a non-extractable signing key, never the original extractable handle.
   const privateKey = await unlockCredential(bundle, password);
   return { bundle, privateKey, publicKey };
+}
+/**
+ * New enrollment only: try the server's algorithms in preference order.
+ * Explicit algorithm selection is strict. Only a native NotSupportedError during
+ * local credential creation permits trying the next allowed algorithm; never
+ * retry on password, crypto integrity, storage, enrollment or verification errors.
+ * No network calls or persistence. The caller must disclose classical fallback
+ * and obtain consent before submitting an enrollment proof.
+ */
+export async function generateRegistrationCredential({ allowedAlgorithms, algorithm, ...options } = {}) {
+  const policy = algorithmPolicy({ allowedAlgorithms });
+  if (algorithm !== undefined && !policy.includes(algorithm)) {
+    throw new Error('Selected algorithm is not allowed by the server');
+  }
+  const candidates = algorithm === undefined ? policy : [algorithm];
+  const unsupportedAlgorithms = [];
+  for (const candidate of candidates) {
+    try {
+      const credential = await generateCredential({ ...options, algorithm: candidate });
+      return { ...credential, algorithm: candidate, unsupportedAlgorithms };
+    } catch (error) {
+      // generateCredential wraps a NotSupportedError from generateKey with a
+      // readable message. Later Web Crypto operations can throw it directly.
+      if (error.name !== 'NotSupportedError' && error.cause?.name !== 'NotSupportedError') throw error;
+      unsupportedAlgorithms.push(candidate);
+    }
+  }
+  throw new Error(`This browser does not support the required registration algorithms (${candidates.join(', ')}). Use a browser that supports one of these algorithms.`);
 }
 export async function unlockCredential(bundle, password) {
   validateCredential(bundle);

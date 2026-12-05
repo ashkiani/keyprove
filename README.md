@@ -11,7 +11,7 @@ KeyProve also supplies optional end-to-end enrollment: administrator-issued invi
 ## Requirements
 
 - Node.js 20 or newer for the original ECDSA mode. For ML-DSA use an up-to-date Node.js 24 LTS or newer with native ML-DSA and AKP JWK support (tested on Node.js 24.11.1).
-- Modern browsers with Web Crypto, IndexedDB, and ES modules for browser credentials and optional UI. ML-DSA additionally requires native Web Crypto key generation, raw-public import/export, PKCS#8 wrapping/unwrapping and signing; availability varies by browser/version. Unsupported clients fail rather than falling back to ECDSA.
+- Modern browsers with Web Crypto, IndexedDB, and ES modules for browser credentials and optional UI. ML-DSA additionally requires native Web Crypto key generation, raw-public import/export, PKCS#8 wrapping/unwrapping and signing; availability varies by browser/version. The built-in registration UI tries the server's permitted algorithms in order and requires confirmation before selecting ECDSA when ML-DSA is also offered. A PQ-only policy fails on an unsupported browser. Existing credentials never fall back.
 - A trustworthy browser origin and HTTPS for deployment. Localhost HTTP is suitable for local development.
 
 ## Install
@@ -85,7 +85,9 @@ const keyprove = createKeyprove({
 });
 ```
 
-The first allowed algorithm is the preferred algorithm for the built-in registration UI. A custom registration UI can supply `algorithm` to `mountRegistration()` or `generateCredential()`. The server exposes its policy in `startRegistration().allowedAlgorithms`, and checks it independently; the client cannot choose a disallowed algorithm or change the algorithm associated with a registered public key. A mixed policy permits classical authentication, so it is **not** a PQ-only policy and is not a hybrid dual-signature mode. Unsupported server configurations fail at startup.
+`allowedAlgorithms` is an ordered list: the first entry is the server's highest preference for new registration. The built-in registration UI tries each permitted algorithm in order using native Web Crypto, continuing only when local credential generation reports `NotSupportedError`. For example, with `['ml-dsa-65', 'ml-dsa-44', 'ecdsa-p256-sha256']`, a browser that supports ML-DSA-44 but not ML-DSA-65 registers with ML-DSA-44. If neither is supported, the UI warns that ECDSA is not post-quantum resistant, recommends using a browser with the required ML-DSA support, and asks the user to confirm before submitting enrollment. Cancelling leaves the invitation available for another registration attempt. If no allowed algorithm is supported, registration fails. Other cryptographic, enrollment, storage and authentication errors do not trigger fallback.
+
+An explicit `algorithm` passed to `mountRegistration()` is a strict override within the server's permitted list; it does not fall back. Put ML-DSA before ECDSA if you want to prefer post-quantum authentication. An ECDSA-first list intentionally prefers classical authentication even on a PQ-capable browser. The server exposes its policy in `startRegistration().allowedAlgorithms` and independently enforces membership, not the client's claimed capabilities or preference. A custom client can deliberately select any allowed algorithm. A mixed policy permits classical authentication, so it is **not** a PQ-only policy and is not a hybrid dual-signature mode. Unsupported server configurations fail at startup. Algorithm selection applies only to new enrollment; an existing credential remains bound to its registered algorithm.
 
 For a custom client:
 
@@ -100,6 +102,8 @@ const credential = await generateCredential({
 // signEnrollment(), unlockCredential(), signRequest() and signedFetch()
 // infer the algorithm from the public key or encrypted credential.
 ```
+
+For a custom registration UI that follows the server's preference order, use `generateRegistrationCredential({ email, password, allowedAlgorithms: start.allowedAlgorithms })` from `@ashkiani/keyprove/browser` instead. It returns the same credential fields plus `algorithm` and `unsupportedAlgorithms` (the higher-preference algorithms that were tried but unavailable). It only creates a credential locally; your UI must disclose classical fallback and obtain user consent before sending the enrollment proof. `generateCredential()` remains a strict single-algorithm API.
 
 | HTTP signature algorithm | Raw public key | Raw signature | Base64 signature | Body digest |
 |---|---:|---:|---:|---|
@@ -261,6 +265,16 @@ npm run demo
 
 On Bash: `KEYPROVE_ALGORITHM=ml-dsa-65 npm run demo`.
 
+To test ordered preferences and browser fallback in the demo (PowerShell):
+
+```powershell
+Remove-Item Env:KEYPROVE_ALGORITHM -ErrorAction SilentlyContinue
+$env:KEYPROVE_ALLOWED_ALGORITHMS = 'ml-dsa-65,ml-dsa-44,ecdsa-p256-sha256'
+npm run demo
+```
+
+On Bash: `KEYPROVE_ALLOWED_ALGORITHMS=ml-dsa-65,ml-dsa-44,ecdsa-p256-sha256 npm run demo` (unset `KEYPROVE_ALGORITHM` first). Do not set both environment variables. A browser without the offered ML-DSA capabilities should display the warning before classical enrollment; a capable browser should register using the highest supported preference. Use separate test accounts or export existing local credentials before replacement.
+
 Run automated tests with `npm test`. The suite runs the classical regression tests on older Node releases and skips native PQ cases when unavailable. On an ML-DSA-capable runtime, `npm run test:pq` requires the native PQ cases to run. The tests exercise the browser module through Node Web Crypto; test the actual target browser and deployment separately.
 
 ## Existing lower-level API
@@ -268,7 +282,7 @@ Run automated tests with `npm test`. The suite runs the classical regression tes
 The v0.1.0 API remains exported:
 
 - `@ashkiani/keyprove/server`: `createVerifier()`, `createMemoryChallengeStore()`, `verifyEnrollmentProof()`, `keyIdFromPublicKey()` and `KeyproveError`.
-- `@ashkiani/keyprove/browser`: `generateCredential()`, `unlockCredential()`, `saveCredential()`, `getCredential()`, `listCredentials()`, `deleteCredential()`, `validateCredential()`, `signEnrollment()`, `signRequest()`, `signedFetch()`, `keyIdFromPublicKey()`.
+- `@ashkiani/keyprove/browser`: `generateCredential()`, `generateRegistrationCredential()`, `unlockCredential()`, `saveCredential()`, `getCredential()`, `listCredentials()`, `deleteCredential()`, `validateCredential()`, `signEnrollment()`, `signRequest()`, `signedFetch()`, `keyIdFromPublicKey()`.
 - `@ashkiani/keyprove/signatures`: the existing RFC 9421 signature helpers.
 
 The original encrypted credential backup format and existing ECDSA RFC 9421 signing profile are unchanged. Version 2 backups and the ML-DSA signing profiles are additive.

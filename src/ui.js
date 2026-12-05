@@ -1,6 +1,6 @@
 /** Optional vanilla-JS KeyProve user interfaces; execute under your app's origin. */
 import {
-  generateCredential, saveCredential, getCredential, listCredentials, deleteCredential,
+  generateRegistrationCredential, saveCredential, getCredential, listCredentials, deleteCredential,
   unlockCredential, validateCredential, signEnrollment, signedFetch
 } from './browser.js';
 
@@ -69,12 +69,19 @@ export function mountRegistration({ container, startUrl, finishUrl, onRegistered
       if (password.value !== confirm.value) throw new Error('Passwords do not match');
       const registrationOrigin = new URL(finishUrl, location.href).origin;
       const start = await postJson(startUrl, { email: email.value, invitationToken: invite.value });
-      // The server advertises its policy; never silently fall back to ECDSA if PQ fails.
-      const chosenAlgorithm = algorithm ?? start.allowedAlgorithms?.[0] ?? 'ecdsa-p256-sha256';
-      if (start.allowedAlgorithms && !start.allowedAlgorithms.includes(chosenAlgorithm)) throw new Error('Selected algorithm is not allowed by the server');
       const existing = await getCredential(email.value).catch(() => null);
       if (existing && !window.confirm('Registration will replace the local credential for this email. Export an encrypted backup first if you need to retain it. Continue?')) throw new Error('Registration cancelled');
-      created = await generateCredential({ email: email.value, password: password.value, algorithm: chosenAlgorithm });
+      created = await generateRegistrationCredential({ email: email.value, password: password.value,
+        allowedAlgorithms: start.allowedAlgorithms, algorithm });
+      const pqOffered = start.allowedAlgorithms?.some(value => value.startsWith('ml-dsa-'));
+      if (created.algorithm === 'ecdsa-p256-sha256' && pqOffered) {
+        const unavailable = created.unsupportedAlgorithms;
+        const reason = unavailable.length
+          ? `This browser does not support ${unavailable.join(', ')} for KeyProve registration.`
+          : 'Classical authentication was selected by the configured preference.';
+        const warning = `${reason} Your server allows ECDSA P-256, but this credential will NOT be post-quantum resistant. To use post-quantum authentication, use a browser that supports an allowed ML-DSA algorithm and select it through the server preference or registration configuration. Continue with classical registration?`;
+        if (!window.confirm(warning)) throw new Error('Registration cancelled. No credential was registered.');
+      }
       const signature = await signEnrollment({ email: created.bundle.email, origin: registrationOrigin,
         token: start.token, challenge: start.challenge, publicKey: created.publicKey, privateKey: created.privateKey });
       const result = await postJson(finishUrl, { email: created.bundle.email, token: start.token,
@@ -86,7 +93,8 @@ export function mountRegistration({ container, startUrl, finishUrl, onRegistered
         throw new Error(`Registered, but local storage failed. An encrypted backup download was started: ${storageError.message}`);
       }
       password.value = confirm.value = invite.value = '';
-      inform(`Registered ${result.email}. The encrypted credential is stored in this browser.`);
+      const security = created.algorithm === 'ecdsa-p256-sha256' ? 'classical; not post-quantum resistant' : 'post-quantum resistant signature algorithm';
+      inform(`Registered ${result.email} using ${created.algorithm} (${security}). The encrypted credential is stored in this browser.`);
       onRegistered?.({ ...result, bundle: created.bundle });
     } catch (err) { inform(err.message, true); }
     finally { submit.disabled = false; }
